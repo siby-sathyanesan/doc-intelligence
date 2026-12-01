@@ -1,0 +1,44 @@
+---
+description: Frontend architecture, stack, layout, and hard rules for the Vue app
+globs: frontend/**
+alwaysApply: false
+---
+
+# Frontend Overview
+
+Vue 3 SPA in `frontend/`. It consumes the FastAPI backend. Domain API modules are added only when a screen needs them.
+
+## Stack
+
+| Area | Choice |
+|---|---|
+| Language | TypeScript (`vue-tsc`) |
+| App | Vue 3, `<script setup lang="ts">` |
+| Build | Vite. Node `>=22.12` (`.nvmrc`) |
+| Routing | Vue Router |
+| Client state | Pinia |
+| HTTP | `fetch` in `src/lib/api.ts` |
+| UI | Tailwind CSS v4 + shadcn-vue |
+| Packages | npm (`package.json` + `package-lock.json`) |
+
+## Layout
+
+```
+frontend/src/
+  main.ts                 # createApp, Pinia, router
+  router/index.ts
+  views/                  # route screens
+  components/ui/          # shadcn-vue only
+  lib/api.ts              # envelope client
+  lib/utils.ts            # cn()
+  stores/                 # Pinia, when a screen needs shared client state
+  api/                    # one file per backend module, when added
+```
+
+## Hard rules
+
+1. Components and views do not call `fetch`. They call `src/api/{module}.ts`, which calls `api()` from `src/lib/api.ts`.
+2. Pinia holds client state. Do not duplicate server payloads in a store unless a screen needs them across routes.
+3. Config comes from `import.meta.env` (`VITE_*`). Never hardcode the API origin. Do not commit `.env`.
+4. Path alias is `@/` → `src/`.
+5. `npm run typecheck` and `npm run lint` must pass. Do not add a second UI kit or a second HTTP client.

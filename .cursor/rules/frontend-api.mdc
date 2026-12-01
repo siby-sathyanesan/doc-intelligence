@@ -1,0 +1,39 @@
+---
+description: Typed API client and backend response envelope for the Vue app
+globs: frontend/**
+alwaysApply: false
+---
+
+# Frontend API
+
+`src/lib/api.ts` is the only file that calls `fetch`. Domain modules, when added, live in `src/api/{module}.ts` and return unwrapped `data`. Views and stores never read `success` or `meta`.
+
+```ts
+import { api } from '@/lib/api'
+
+export function getDocument(uuid: string, token: string) {
+  return api<Document>(`/api/v1/documents/${uuid}`, { token })
+}
+```
+
+Pass `token` when the call needs `Authorization: Bearer`. The client does not read storage itself.
+
+## Envelope
+
+Success:
+
+```json
+{ "success": true, "data": {}, "meta": { "request": {}, "timestamp": "" }, "errors": [] }
+```
+
+Failure (`data` is `[]`, `errors` has at least one `{ message, field? }`):
+
+```json
+{ "success": false, "data": [], "meta": {}, "errors": [{ "field": "name", "message": "Field required" }] }
+```
+
+`api()` throws `ApiError` when the status is not 2xx, `success` is false, or the body is not JSON. `ApiError.errors` is that array.
+
+## Lists
+
+Query `page` and `per_page` (max 100). Pagination is `meta.pagination`: `total_items_count`, `result_items_count`, `per_page`, `current_page` (1-indexed), `total_pages`. Do not send `skip` or `limit`.

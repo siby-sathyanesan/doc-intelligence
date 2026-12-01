@@ -1,0 +1,155 @@
+---
+description: Test infrastructure and standards: SAVEPOINT DB isolation, AsyncClient, factories, Hypothesis profile, markers, service/repository test patterns
+globs: **/tests/**/*.py, **/pytest.ini
+alwaysApply: false
+---
+
+# Testing Standards
+
+## Strategy
+
+- Schema is created **once per test session**. Each test runs inside a SAVEPOINT that is rolled back at the end. No DROP/CREATE between tests.
+- This only works because repositories and seeders use `flush()`, never `commit()`. Do not call `commit()` in test bodies either.
+- Tests run in Docker against real PostgreSQL (`docker compose exec api python -m pytest ...`).
+
+## Layout
+
+```
+tests/
+├── conftest.py            # db_session (SAVEPOINT), async_client, mock_db_session, Hypothesis profile
+├── factories.py           # make_admin_user, make_regular_user, make_mock_document, ...
+├── modules/
+│   ├── conftest.py        # shared integration fixtures: client, seeded_db, user_token (defined ONCE)
+│   └── {module}/
+│       ├── conftest.py    # module-specific fixtures only if needed
+│       └── test_*.py
+└── test_*.py              # cross-cutting (health, config, auth)
+```
+
+Never copy-paste fixtures into test files. Use factories instead of inline ORM construction.
+
+## Core DB fixtures (`tests/conftest.py`): do not deviate
+
+```python
+@pytest_asyncio.fixture(scope="session")
+async def test_db_engine():
+    engine = create_async_engine(DATABASE_URL, poolclass=NullPool)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield engine
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+    await engine.dispose()
+
+@pytest_asyncio.fixture(scope="session", autouse=True)
+async def cleanup_connections():
+    yield
+    try:
+        from app.db.session import engine
+        await engine.dispose()
+    except Exception:
+        pass
+
+@pytest_asyncio.fixture
+async def db_session(test_db_engine, request):
+    if request.node.get_closest_marker("database_isolation"):
+        maker = async_sessionmaker(test_db_engine, class_=AsyncSession, expire_on_commit=False)
+        async with maker() as session:
+            yield session
+        return
+    async with test_db_engine.connect() as conn:
+        await conn.begin()
+        await conn.begin_nested()                      # SAVEPOINT
+        session = AsyncSession(bind=conn, expire_on_commit=False)
+        yield session
+        await session.close()
+        await conn.rollback()
+```
+
+Requires: `flush()` everywhere, `NullPool` on the test engine, `expire_on_commit=False`.
+
+## HTTP tests: `httpx.AsyncClient` only
+
+`fastapi.testclient.TestClient` is **forbidden** (its own event loop conflicts with pytest-asyncio).
+
+Use `from httpx import ASGITransport, AsyncClient` and `transport=ASGITransport(app=app)`. The old `AsyncClient(app=app)` shortcut was removed in httpx 0.28, and uv installs current httpx.
+
+```python
+@pytest_asyncio.fixture
+async def client(db_session: AsyncSession):          # defined once in tests/modules/conftest.py
+    db_session.expire_on_commit = False
+    async def override_get_db():
+        yield db_session
+    app.dependency_overrides[get_db] = override_get_db
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        yield c
+    app.dependency_overrides.clear()
+
+@pytest.mark.asyncio
+async def test_login_success(client):
+    response = await client.post("/api/v1/admin/login", json={...})
+    assert response.status_code == 200
+```
+
+## pytest configuration
+
+- `asyncio_mode = strict`: every async test needs `@pytest.mark.asyncio`.
+- Markers: `unit`, `integration`, `property`, `slow`, `database`, `database_isolation`.
+- `database_isolation`: for tests that create their own engine/session (e.g. concurrency); makes `db_session` skip SAVEPOINT wrapping.
+
+```python
+@pytest.mark.database_isolation
+@pytest.mark.asyncio
+async def test_concurrent_access(): ...
+```
+
+## Service tests (no FastAPI)
+
+```python
+@pytest.mark.asyncio
+async def test_create_user_duplicate_email():
+    mock_repo = Mock(spec=UserRepository)
+    mock_repo.get_by_email = AsyncMock(return_value=User(id=1, email="test@example.com"))
+    service = UserService(mock_repo)
+    with pytest.raises(ValueError, match="Email already exists"):
+        await service.create_user(UserCreate(email="test@example.com", name="Test"))
+```
+
+## Repository tests
+
+Use `db_session`, stage with `flush()`, test real constraints and FKs.
+
+## General rules
+
+- No network calls in unit tests.
+- Use `@pytest.mark.parametrize` for multiple scenarios.
+- Cover edge cases and error paths.
+- **No `asyncio.sleep()` in unit tests.** Mock `datetime.now` for distinct timestamps:
+
+```python
+BASE = datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+with patch("app.core.security.datetime") as mock_dt:
+    mock_dt.now.side_effect = [BASE, BASE + timedelta(seconds=2)]
+```
+
+Integration tests of real Redis TTL expiry may sleep but MUST be `@pytest.mark.slow`.
+
+## Property-based tests (Hypothesis)
+
+- Global profile in `tests/conftest.py`: `max_examples=50`, `deadline=None`.
+- Don't add `@settings(max_examples=N)` unless you need a different count. Never default to 100. Don't set `deadline` (event-loop startup in `asyncio.run()` causes false `DeadlineExceeded`/`Flaky`).
+- Async code under Hypothesis: sync test calling `asyncio.run(_run())`. **Never** combine `@given` with `@pytest.mark.asyncio`.
+
+```python
+@pytest.mark.property
+@settings()
+@given(amount=st.integers(min_value=1))
+def test_balance_invariant(amount: int) -> None:
+    async def _run():
+        ...
+    asyncio.run(_run())
+```
+
+## Taskiq tests
+
+Use `InMemoryBroker`; see `backend-taskiq.mdc`.

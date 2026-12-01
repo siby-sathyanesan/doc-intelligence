@@ -1,0 +1,68 @@
+---
+description: Alembic migration workflow, file structure, column standards and downgrade rules
+globs: **/alembic/**/*.py, **/alembic.ini
+alwaysApply: false
+---
+
+# Alembic Migrations
+
+## Setup
+
+- Async-compatible `env.py`, `asyncpg` driver, same `DATABASE_URL` as the app.
+- `alembic.ini` file template produces UTC-timestamped revision IDs (e.g. `20260715143022`).
+
+## Generate (never hand-craft filenames or revision IDs)
+
+```bash
+docker compose exec api alembic revision --autogenerate -m "describe the change"
+```
+
+Hand-crafted zeroed timestamps (`20260712000000`) from two developers on the same day cause duplicate revision collisions.
+
+## Workflow for every schema change
+
+1. Update the SQLAlchemy model (and register it in `app/db/models_registry.py`).
+2. `alembic revision --autogenerate -m "description"`
+3. Review the generated file. Autogenerate can miss check constraints and server defaults.
+4. `alembic upgrade head`
+5. `alembic downgrade -1` and verify rollback works.
+6. `alembic upgrade head` again.
+7. Commit model + migration in the same commit.
+
+## File structure rules
+
+- `revision` MUST match the filename prefix exactly.
+- `down_revision` MUST point at the immediately preceding migration (linear chain, no branches).
+- `branch_labels` and `depends_on` stay `None`.
+- `downgrade()` MUST fully reverse `upgrade()`; never leave it empty.
+
+## Column standards (every new table)
+
+```python
+sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
+sa.Column("uuid", sa.String(length=36), nullable=False),
+sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+sa.PrimaryKeyConstraint("id"),
+sa.UniqueConstraint("uuid"),
+```
+
+Name every constraint explicitly (`name="uq_<table>_<col>"`) so later migrations can reference it.
+
+## Downgrade order
+
+Drop indexes before tables; drop FK-dependent tables before parents. Use `IF EXISTS`.
+
+```python
+def downgrade() -> None:
+    op.execute("DROP INDEX IF EXISTS ix_document_chunks_uuid")
+    op.drop_table("document_chunks")
+    op.execute("DROP INDEX IF EXISTS ix_documents_uuid")
+    op.drop_table("documents")
+```
+
+## Hard rules
+
+- One logical change per migration.
+- Never edit a migration that has been committed or applied; add a new corrective one.
+- Never deploy without testing both upgrade and downgrade.

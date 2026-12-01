@@ -1,0 +1,96 @@
+---
+description: Docker-only command reference plus uv dependency management for running, testing, migrating, linting the backend; service ports and access points
+alwaysApply: false
+---
+
+# Backend Commands (Docker only)
+
+**All backend commands run inside the `api` container, never on the host.** Python, pytest, alembic, ruff and mypy live in the container's uv-managed virtualenv (`/app/.venv`, on `PATH`). `docker-compose.yml` is in the backend root, so run everything from there:
+
+```bash
+cd doc-intelligence/backend
+docker compose exec api <command>
+```
+
+```bash
+# ❌ python -m pytest ... | pytest ... | alembic upgrade head | ruff check . | pip install ...
+# ✅ docker compose exec api python -m pytest tests/modules/documents/ -v
+```
+
+## Dependencies (uv only, never pip)
+
+Dependency changes edit `pyproject.toml` and `uv.lock`, so run them with uv from the backend root, then rebuild the image. `uv` is a package-management tool, not app code, so this is the one exception to "nothing on the host".
+
+```bash
+uv init --no-workspace --python 3.13        # once, new project
+uv add fastapi==0.165.0 "uvicorn[standard]" sqlalchemy asyncpg alembic pydantic-settings redis
+uv add --dev pytest pytest-asyncio hypothesis httpx ruff mypy
+uv add taskiq taskiq-redis taskiq-fastapi "taskiq-dashboard[server]"
+uv remove <package>
+uv lock --upgrade-package <package>         # upgrade one package
+uv sync --frozen                            # install exactly what uv.lock says
+docker compose up --build                   # rebuild image after dependency changes
+```
+
+
+- Commit `pyproject.toml` and `uv.lock` together. Do not create `requirements.txt`.
+- Keep `.python-version` at `3.13`.
+- `Dockerfile`, `entrypoint.sh` and `docker-compose.yml` live in the backend root. The Dockerfile is multi-stage: the builder runs `uv sync --frozen --no-install-project` into `/opt/venv` (dev group included, since tests/ruff/mypy run in the container); the runtime stage copies `/opt/venv` and has no uv or compiler.
+- `docker-compose.yml` uses `build: .`, mounts only source and config (`./app`, `./tests`, `./alembic`, ...) so `/opt/venv` isn't shadowed, and sets `UVICORN_ARGS: "--reload"` for the api.
+- `entrypoint.sh`: with no command it runs `alembic upgrade head` then uvicorn (api). With a command (taskiq worker) it just `exec`s it; only the api runs migrations.
+
+
+## Containers
+
+
+
+```bash
+docker compose up                # start
+docker compose up -d             # background
+docker compose up --build        # rebuild
+docker compose down              # stop
+docker compose down -v && docker compose up --build   # clean restart (wipes data)
+docker compose exec db psql -U postgres -c "CREATE DATABASE doc_intelligence_test_db;"   # REQUIRED after any volume wipe
+docker compose logs -f api
+docker compose ps
+docker compose exec api bash
+```
+
+## Tests
+
+```bash
+docker compose exec api python -m pytest
+docker compose exec api python -m pytest --cov=app
+docker compose exec api python -m pytest tests/modules/documents/test_document_router.py -v
+docker compose exec api python -m pytest tests/modules/documents/ -v
+docker compose exec api python -m pytest tests/modules/documents/test_document_router.py -v --no-header 2>&1 | tail -60
+```
+
+## Migrations (details in `backend-migrations.mdc`)
+
+```bash
+docker compose exec api alembic revision --autogenerate -m "Description"
+docker compose exec api alembic upgrade head
+docker compose exec api alembic downgrade -1
+```
+
+## Code quality
+
+```bash
+docker compose exec api ruff check .
+docker compose exec api ruff format .
+docker compose exec api mypy app
+```
+
+## Ports
+
+| Service | Port | Purpose |
+|---|---|---|
+| FastAPI | 8000 | API |
+| PostgreSQL | 5432 | Database |
+| Redis | 6379 | Cache (DB 0) + Taskiq (DB 1) |
+| MinIO | 9000 / 9001 | S3 API / console |
+| Mailpit | 1025 / 8025 | SMTP / UI (optional) |
+| Taskiq Dashboard | 8001 | Job monitoring |
+
+Access points: `http://localhost:8000/docs`, `http://localhost:8000/health`, MinIO console `http://localhost:9001` (minioadmin/minioadmin), Mailpit `http://localhost:8025`.

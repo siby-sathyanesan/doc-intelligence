@@ -1,0 +1,131 @@
+---
+description: Responsibilities and code patterns for routers, services, repositories, models, schemas, async rules and error handling
+globs: **/app/modules/**/*.py, **/app/core/**/*.py, **/app/api/**/*.py
+alwaysApply: false
+---
+
+# Layered Architecture Rules
+
+Module layout:
+
+```
+modules/{module}/
+├── models/ (one model per file, exported via __init__.py)
+├── schema.py
+├── repository.py
+├── services.py
+└── routes/v1/router.py
+```
+
+Layer order: `routes/` -> `services.py` -> `repository.py` -> `models/`. Never skip a layer.
+
+## Routers
+
+Do: HTTP handling, request parsing, response formatting, dependency injection, translate service exceptions to HTTP errors.
+Don't: business logic, SQL, import ORM models, manage transactions.
+
+```python
+# ✅ thin router
+@router.post("/users", response_model=UserResponse)
+async def create_user(user_data: UserCreate, service: UserService = Depends(get_user_service)):
+    try:
+        return await service.create_user(user_data)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+# ❌ logic and DB access in router
+@router.post("/users")
+async def create_user(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
+    if await db.execute(select(User).where(User.email == user_data.email)):
+        raise HTTPException(400, "Email exists")
+```
+
+## Services
+
+Do: business rules, orchestration across repositories, validation beyond schema, transaction-boundary decisions.
+Don't: import FastAPI (`Request`, `Response`, `HTTPException`), touch HTTP objects, write raw SQL.
+Raise domain exceptions (`ValueError`, custom classes); routers translate them.
+
+Background work: call `await task.kiq(...)` from the **service**, never from a router. See `backend-taskiq.mdc`.
+
+```python
+class UserService:
+    def __init__(self, repository: UserRepository):
+        self.repository = repository
+
+    async def create_user(self, data: UserCreate) -> User:
+        if await self.repository.get_by_email(data.email):
+            raise ValueError("Email already exists")   # ✅ domain exception
+        return await self.repository.create(data)
+```
+
+## Repositories
+
+Do: query construction, CRUD (`create`, `get`, `update`, `delete`), `AsyncSession` only, return ORM models or schemas, `flush()` after writes.
+Don't: business rules, validation, FastAPI imports, raw rows, **`commit()`** (see `backend-database.mdc`).
+
+```python
+class UserRepository:
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def create(self, user: UserCreate, hashed_password: str) -> User:
+        db_user = User(email=user.email, hashed_password=hashed_password)
+        self.session.add(db_user)
+        await self.session.flush()          # ✅ not commit()
+        await self.session.refresh(db_user)
+        return db_user
+
+    async def get_by_id(self, user_id: int) -> User | None:
+        result = await self.session.execute(select(User).where(User.id == user_id))
+        return result.scalar_one_or_none()
+
+# ❌ business rule ("premium") inside repository
+async def get_active_premium_users(self): ...
+```
+
+## Models
+
+- One model file per entity (or logically grouped), exported in `models/__init__.py`.
+- Inherit `TimestampMixin` (defined in `backend-database.mdc`). Explicit `Mapped[...]` annotations. No business logic.
+- Register every new model in `app/db/models_registry.py` (see `backend-seeders.mdc`).
+- Relationships use string names with `TYPE_CHECKING` imports for the target class.
+
+## Schemas (Pydantic v2)
+
+Separate schemas per operation: `{Entity}Create`, `{Entity}Update`, `{Entity}Response`, optional `{Entity}InDB`. Never use ORM models as request or response models. Never include secrets (passwords) in responses.
+
+```python
+class UserCreate(BaseModel):
+    email: str
+    name: str
+
+class UserUpdate(BaseModel):
+    name: str | None = None
+
+class UserResponse(BaseModel):
+    id: int
+    email: str
+    name: str
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+```
+
+## Async rules (strict, driver is `postgresql+asyncpg`)
+
+- `async def` + `await` for every DB code path; `AsyncSession` everywhere; no blocking I/O in request handlers.
+- Mixing sync and async DB access is forbidden.
+
+## Error handling
+
+- Services raise domain exceptions; routers map them to HTTP status codes with clear messages.
+- Error responses are wrapped by the middleware envelope (see `backend-api-contract.mdc`).
+
+## Pagination and queries
+
+- Always paginate list endpoints (default 10-50, max 100) using `PaginationParams`; details in `backend-api-contract.mdc`.
+- Avoid N+1: `selectinload()` for one-to-many, `joinedload()` for many-to-one. Keep transactions short.
+
+```python
+result = await session.execute(select(User).options(selectinload(User.posts)))
+```

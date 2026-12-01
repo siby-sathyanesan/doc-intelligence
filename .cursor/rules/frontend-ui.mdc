@@ -1,0 +1,20 @@
+---
+description: Tailwind CSS and shadcn-vue component rules for the Vue app
+globs: frontend/**
+alwaysApply: false
+---
+
+# Frontend UI
+
+Style with Tailwind utilities. Interactive primitives come from shadcn-vue in `src/components/ui`. Add one with the CLI from `frontend/` (Node 22):
+
+```bash
+npx shadcn-vue@latest add button
+```
+
+Do not hand-copy registry components, and do not add another component library.
+
+- `cn` comes from `@/lib/utils` (the `cn` package). Use it to merge `class` on shadcn components.
+- Keep generated files in `src/components/ui` as the CLI wrote them.
+- App screens live in `src/views`. Compose shadcn components there; do not restyle them with a second CSS system.
+- Tokens live in `src/style.css` (`@theme`, CSS variables). Do not invent one-off colors in views when a token exists (`bg-background`, `text-muted-foreground`, `bg-primary`).

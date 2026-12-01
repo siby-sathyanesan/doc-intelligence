@@ -1,0 +1,117 @@
+---
+description: Backend architecture overview, tech stack, directory layout and non-negotiable rules for the FastAPI backend
+alwaysApply: true
+---
+
+# Backend Overview
+
+Project: **doc-intelligence** (Python package/distribution name `doc-intelligence`, DB names `doc_intelligence_*`).
+Async FastAPI backend. Layered architecture, Docker-only execution, uv for dependencies, Postgres + Redis + Taskiq.
+Detailed rules live in the other `backend-*.mdc` files; this file is the index and the hard rules.
+
+## Request flow
+
+```
+Client -> Router (HTTP only) -> Service (business logic) -> Repository (data access) -> Database
+Service -> Taskiq broker -> Background worker
+```
+
+## Non-negotiable rules
+
+1. Routers are thin: no business logic, no SQL, no ORM imports, no transactions.
+2. Services are framework-agnostic: no FastAPI imports, unit-testable with mocked repositories.
+3. Repositories use `AsyncSession` only, call `flush()` after writes, **never** `commit()`.
+4. `get_db()` in `app/db/session.py` is the only place that calls `commit()`/`rollback()` for a request.
+5. Everything touching the DB is `async def` + `await`. No sync `Session`, `create_engine`, `.query()`.
+6. Never expose ORM models in API responses; use separate Pydantic schemas.
+7. Every table has `id`, `uuid`, `created_at`, `updated_at` (`TimestampMixin`, UTC).
+8. All list endpoints paginate with `page`/`per_page` (`PaginationParams`). `skip`/`limit` is deprecated.
+9. Backend commands run inside Docker (`docker compose exec api ...`), never on the host. See `backend-commands.mdc`.
+10. Secrets come from env vars via `app.core.config.settings`. Never hardcode; never commit `.env`.
+11. Dependencies are managed with **uv** only (`pyproject.toml` + `uv.lock`). Never use `pip`, `pip install`, or `requirements.txt`.
+12. `docker-compose.yml` and `Dockerfile` live in the backend root, not in a `docker/` subfolder.
+
+## Tech stack
+
+| Area | Choice |
+|---|---|
+| Language / runtime | Python 3.13 (`.python-version` = `3.13`, `requires-python = ">=3.13"`, Docker `ARG PYTHON_VERSION=3.13`) |
+| Package manager | uv (lockfile `uv.lock`, committed) |
+| Web | FastAPI 0.165.0 (pinned `fastapi==0.165.0`), Uvicorn |
+| DB | PostgreSQL 18, SQLAlchemy 2.0.23 (async, `DeclarativeBase`), asyncpg 0.31.0 (REQUIRED), Alembic 1.13.0 |
+| Cache | Redis 8 |
+| Validation / config | Pydantic 2.9.0, pydantic-settings 2.1.0 |
+| AWS / external | boto3 1.34.0, MinIO (local S3), Mailpit (local SMTP), aiosmtplib 5.1.1 |
+| Testing | pytest 9.0.3, pytest-asyncio 1.4.0, Hypothesis 6.92.1, httpx 0.25.2 |
+| Background jobs | taskiq >=0.12.4, taskiq-redis >=1.2.3, taskiq-fastapi >=0.5.0, taskiq-dashboard >=0.4.4 (needs `granian`) |
+| Tooling | ruff 0.1.8, mypy 1.7.1, Docker + Docker Compose |
+
+Versions below (other than Python and FastAPI) are the reference versions from the original app. With uv, add current compatible releases via `uv add` and let `uv.lock` pin them.
+
+## Repository layout
+
+```
+doc-intelligence/backend/
+├── app/
+│   ├── main.py                 # entry point; lifespan, middleware, router mounting
+│   ├── core/                   # config.py, logging.py, cache.py, aws.py, exceptions.py,
+│   │                           # pagination.py, response_wrapper.py, security.py, middleware.py
+│   ├── db/
+│   │   ├── base.py             # Base + TimestampMixin / soft-delete mixins
+│   │   ├── models_registry.py  # pure "import all models" (mapper resolution), single source of truth
+│   │   ├── base_models.py      # models_registry + Taskiq handlers (worker/scheduler startup only)
+│   │   ├── session.py          # engine, async_session_maker, get_db() (owns commit/rollback)
+│   │   ├── init_db.py          # runs seeders in dependency order, commits once
+│   │   └── seeders/            # idempotent reference-data seeders
+│   ├── api/health.py           # unversioned /health
+│   ├── tasks/                  # Taskiq infrastructure (see backend-taskiq.mdc)
+│   └── modules/{module}/       # business domains
+│       ├── models/             # one model per file, exported in __init__.py
+│       ├── schema.py           # Pydantic schemas
+│       ├── repository.py       # data access
+│       ├── services.py         # business logic
+│       └── routes/v1/router.py # (and v2/ when needed)
+├── alembic/versions/
+├── docker-compose.yml          # service orchestration (backend root)
+├── Dockerfile                  # multi-stage uv-based image (backend root)
+├── entrypoint.sh               # waits for Postgres, runs migrations for api, execs command for workers
+├── init-scripts/               # Postgres init SQL (e.g. create-dashboard-db.sql)
+├── tests/                      # conftest.py, factories.py, modules/{module}/test_*.py
+├── .env / .env.example
+├── pyproject.toml              # project metadata, dependencies, ruff/mypy config
+├── uv.lock                     # committed lockfile
+├── .python-version             # 3.13
+└── pytest.ini
+```
+
+## Conventions
+
+- Absolute imports from `app.*` (`from app.core.config import settings`).
+- Files `snake_case.py`; tests `test_*.py`. Functions `snake_case`, classes `PascalCase`, constants `UPPER_SNAKE_CASE`, private `_leading_underscore`.
+- Type hints on every signature; modern syntax (`list[str]`, `X | None`, never `List`/`Optional`).
+- Small single-purpose functions, explicit over implicit, no hidden side effects.
+- API versioning: `/api/v1/*`, `/api/v2/*`; separate router file per version. Health stays unversioned at `/health`.
+- Config files: `.env` (gitignored), `.env.example` (template), `test.env`, `pyproject.toml`, `uv.lock`, `.python-version`, `pytest.ini`.
+
+## Docker services (docker-compose.yml, all share `.env` via `env_file`)
+
+`api`, `db` (Postgres), `redis` (DB 0 cache, DB 1 Taskiq), `minio`, `mailpit`, `taskiq-worker` (scalable), `taskiq-dashboard` (port 8001). There is no `taskiq-scheduler` service in this project, so cron `schedule=[...]` labels do not fire. If one is added later it must be a singleton (never >1).
+
+## Security baseline
+
+- Validate all input with Pydantic; never trust client data; sanitize user-generated content.
+- ORM/parameterized queries only; never build SQL by string concatenation.
+- Secrets in env vars; keep `.env.example` current.
+
+## Where to look
+
+| Task | Rule file |
+|---|---|
+| Router/service/repository/model/schema code | `backend-layers.mdc` |
+| Sessions, SQLAlchemy, transactions | `backend-database.mdc` |
+| Seeders / models registry | `backend-seeders.mdc` |
+| Alembic migrations | `backend-migrations.mdc` |
+| Response envelope, pagination, errors | `backend-api-contract.mdc` |
+| Tests | `backend-testing.mdc` |
+| Background jobs | `backend-taskiq.mdc` |
+| Docker / run commands / ports | `backend-commands.mdc` |

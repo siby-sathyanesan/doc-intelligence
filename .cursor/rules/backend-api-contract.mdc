@@ -1,0 +1,91 @@
+---
+description: Standard API response envelope, pagination (page/per_page with sentinel dict), and errors array shape
+globs: **/app/**/routes/**/*.py, **/app/**/services.py, **/app/core/pagination.py, **/app/core/response_wrapper.py
+alwaysApply: false
+---
+
+# API Response Contract
+
+`ResponseWrapperMiddleware` wraps every response in a standard envelope. Routers and services return plain data and **never build the envelope manually**.
+
+## Envelope
+
+```json
+{
+  "success": true,
+  "data": { "uuid": "...", "name": "..." },
+  "meta": {
+    "request": { "method": "GET", "endpoint": "/api/v1/documents/abc-123", "status_code": 200, "duration": 0.042 },
+    "timestamp": "2025-01-15T10:30:00.000000+00:00"
+  },
+  "errors": []
+}
+```
+
+Paginated responses add `meta.pagination`:
+
+```json
+"pagination": {
+  "total_items_count": 47,
+  "result_items_count": 10,
+  "per_page": 10,
+  "current_page": 2,
+  "total_pages": 5
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `total_items_count` | int | Items across all pages |
+| `result_items_count` | int | Items on this page |
+| `per_page` | int | Requested page size |
+| `current_page` | int | 1-indexed |
+| `total_pages` | int | `ceil(total/per_page)`, 0 when total = 0 |
+
+## Errors
+
+```json
+{
+  "success": false,
+  "data": [],
+  "meta": { "request": { "method": "POST", "endpoint": "/api/v1/documents", "status_code": 422, "duration": 0.005 }, "timestamp": "..." },
+  "errors": [ { "field": "name", "message": "Field required" } ]
+}
+```
+
+- `errors` is always an array. Success: `[]`. Failure: at least one entry.
+- Entry: `message` (str, required), `field` (str | null, validation errors only).
+- On error `data` is always `[]`.
+
+## Pagination (REQUIRED for every list endpoint)
+
+`page`/`per_page` via `PaginationParams` (`app/core/pagination.py`). Default 10-50, max 100. `skip`/`limit` is deprecated.
+
+Router returns the **sentinel dict**; the middleware builds `meta.pagination`:
+
+```python
+from app.core.pagination import PaginationParams
+
+@router.get("/")
+async def list_items(pagination: PaginationParams = Depends(PaginationParams), db: AsyncSession = Depends(get_db)):
+    service = ItemService(ItemRepository(db))
+    result = await service.list_items(page=pagination.page, per_page=pagination.per_page)
+    return {"items": result.items, "_total": result.total, "_page": result.page, "_per_page": result.per_page}
+```
+
+Service computes `skip` and returns `PaginatedResult`:
+
+```python
+from app.core.pagination import PaginatedResult
+
+async def list_items(self, page: int, per_page: int) -> PaginatedResult:
+    skip = (page - 1) * per_page
+    items = await self.repository.get_all(skip=skip, limit=per_page)
+    total = await self.repository.count_total()
+    return PaginatedResult(items=items, total=total, page=page, per_page=per_page)
+```
+
+```python
+# ❌ deprecated
+async def list_users(skip: int = 0, limit: int = Query(default=10, le=100)): ...
+```

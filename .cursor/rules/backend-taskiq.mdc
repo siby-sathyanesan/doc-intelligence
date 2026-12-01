@@ -1,0 +1,200 @@
+---
+description: Taskiq background jobs with Redis Streams: adding tasks, broker/worker/scheduler setup, retries, DLQ, DB patterns, scheduling, testing, deployment, anti-patterns
+globs: **/app/tasks/**/*.py, **/app/db/base_models.py
+alwaysApply: false
+---
+
+# Taskiq Background Jobs
+
+Stack: `taskiq`, `taskiq-redis` (`RedisStreamBroker` + `RedisAsyncResultBackend`), `taskiq-fastapi`, `taskiq-dashboard` (+ `granian`). Redis DB 1 holds all Taskiq data (stream, results, schedules `app_schedules:*`, DLQ `taskiq:dlq`); DB 0 is app cache.
+
+Env: `TASKIQ_REDIS_URL`, `TASKIQ_QUEUE_NAME=app_tasks`, `TASKIQ_CONSUMER_GROUP=app_workers`, `TASKIQ_STREAM_MAXLEN=100000`, `TASKIQ_IDLE_TIMEOUT=600000` (ms), `TASKIQ_RESULT_TTL=3600` (s), `TASKIQ_DASHBOARD_DB_URL`, `TASKIQ_DASHBOARD_API_TOKEN`.
+
+## Layout
+
+```
+app/tasks/
+├── __init__.py       # exports broker
+├── broker.py         # broker + result backend + middleware chain (single source of truth)
+├── scheduler.py      # TaskiqScheduler + LabelScheduleSource + ListRedisScheduleSource
+├── workers.py        # WORKER_STARTUP/SHUTDOWN: engine, session factory, redis pool
+├── middleware.py     # Logging, CorrelationId, Metrics, DeadLetterQueue
+├── dependencies.py   # DbSession and other shared deps
+├── constants.py      # timeouts, retry limits, queue names (no magic numbers in tasks)
+├── exceptions.py     # TaskError > RetryableError(RateLimitError) / PermanentError
+├── dlq.py            # DLQManager
+└── handlers/         # notifications.py reports.py sync.py cleanup.py webhooks.py (by domain)
+```
+
+## Where tasks are enqueued
+
+From the **service layer** (`await my_task.kiq(...)`), never from routers. Arguments must be JSON-serialisable: pass IDs, never ORM objects.
+
+## Add a task (checklist)
+
+1. Handler in `app/tasks/handlers/<domain>.py`:
+
+```python
+@broker.task(
+    task_name="<domain>.<action>",          # lowercase, dot-separated
+    timeout=DEFAULT_TASK_TIMEOUT,
+    max_retries=DEFAULT_MAX_RETRIES,
+)
+async def my_task(entity_id: str, idempotency_key: str, db: DbSession) -> dict:
+    ...
+    return {"status": "done"}
+```
+
+2. Enqueue: `await my_task.kiq(entity_id="123", idempotency_key="unique-key")`.
+3. Add the handler module to the worker command in `docker-compose.yml` (backend root); restart `taskiq-worker`.
+4. Scheduled job: add `schedule=[{"cron": "*/30 * * * *"}]` to the decorator and the module to the **scheduler** command; restart `taskiq-scheduler`.
+
+Checklist: `domain.action` name; explicit `timeout` and `max_retries`; `idempotency_key` param; serialisable args; module in worker (and scheduler) command; worker restarted.
+
+**Always include `app.tasks.workers` in the worker command.** It registers the startup handlers that set `state.db_session_factory` and `state.redis_pool`. Without it, tasks using `DbSession` or Redis fail with `AttributeError`.
+
+## Design rules
+
+1. One task, one job; compose small tasks via fan-out for workflows.
+2. Explicit inputs only; no globals or closure state.
+3. Idempotent: idempotency key, check-before-write, or upsert.
+4. Deterministic and bounded duration (explicit timeout).
+5. Minimal side effects; batch external calls.
+6. Async libraries only; no blocking calls.
+7. Validate payloads (Pydantic) even for internal producers.
+
+Backward compatibility: new params need defaults; never remove params that may be in flight; never rename `task_name` (add a new task, deprecate the old); deploy workers before producers when adding tasks.
+
+## Broker (`app/tasks/broker.py`)
+
+```python
+result_backend = RedisAsyncResultBackend(redis_url=settings.TASKIQ_REDIS_URL, result_ex_time=settings.TASKIQ_RESULT_TTL)
+
+broker = (
+    RedisStreamBroker(
+        url=settings.TASKIQ_REDIS_URL,
+        queue_name=settings.TASKIQ_QUEUE_NAME,
+        consumer_group_name=settings.TASKIQ_CONSUMER_GROUP,
+        maxlen=settings.TASKIQ_STREAM_MAXLEN,
+        idle_timeout=settings.TASKIQ_IDLE_TIMEOUT,
+        xread_count=100,
+        mkstream=True,
+    )
+    .with_result_backend(result_backend)
+    .with_middlewares(
+        # DashboardMiddleware(url=..., api_token=..., broker_name="app_worker"),  # first, if used
+        CorrelationIdMiddleware(),
+        LoggingMiddleware(),
+        MetricsMiddleware(),
+        SmartRetryMiddleware(default_retry_count=3, default_delay=10, use_jitter=True,
+                             use_delay_exponent=True, max_delay_exponent=300),
+        DeadLetterQueueMiddleware(),   # after retry: fires only on final failure
+    )
+)
+```
+
+Result backend only when callers poll status or chain results. Skip it for fire-and-forget. TTL by type: reports 24h, email 1h, sync 15m, webhooks 4h.
+
+## FastAPI integration (`app/main.py`)
+
+Add to the existing `lifespan`, don't replace it:
+
+```python
+app.state.db_session_factory = AsyncSessionLocal
+if not broker.is_worker_process:
+    await broker.startup()
+yield
+if not broker.is_worker_process:
+    await broker.shutdown()
+
+taskiq_fastapi.init(broker, "app.main:app")   # string path avoids circular imports
+```
+
+## Dependencies and worker events
+
+```python
+async def get_db_session(factory=TaskiqDepends(get_db_session_factory)) -> AsyncGenerator[AsyncSession, None]:
+    async with factory() as session:
+        try:
+            yield session
+            await session.commit()     # task session dependency owns commit (separate from request get_db)
+        except Exception:
+            await session.rollback()
+            raise
+
+DbSession = Annotated[AsyncSession, TaskiqDepends(get_db_session)]
+```
+
+`workers.py`: on `WORKER_STARTUP` create `create_async_engine(settings.DATABASE_URL, pool_size=5, max_overflow=10, pool_recycle=3600)`, `async_sessionmaker(engine, expire_on_commit=False)`, and a Redis `ConnectionPool`; on `WORKER_SHUTDOWN` dispose both. `state.redis_pool` is a pool: wrap with `Redis(connection_pool=...)`.
+
+## Retries and errors
+
+- `RetryableError` (network, 503, timeout, `RateLimitError(retry_after)`): retried with exponential backoff + jitter (10s, 20s, 40s ... cap 300s).
+- `PermanentError` (invalid input, 404, auth): no retry.
+- Classify in task code: catch transport errors -> `RetryableError`; not-found -> `PermanentError`; rate-limited -> `RateLimitError`.
+- Per-task override via `@broker.task(retry_on_error=True, max_retries=5)` or `.kicker().with_labels(max_retries=10, delay=30)`.
+- Idempotency strategies: external idempotency key, check-before-write, `ON CONFLICT` upsert, Redis SET dedup window with TTL.
+
+### Dead letter queue
+
+`DeadLetterQueueMiddleware.post_execute` pushes exhausted failures to Redis list `taskiq:dlq` as JSON (`task_id`, `task_name`, `labels`, `args`, `kwargs`, `error`, `failed_at`, `attempts`) and logs `task.moved_to_dlq`. `DLQManager` (`app/tasks/dlq.py`) provides `get_entries`, `get_count`, `retry_entry`, `retry_all`, `purge_old_entries(30 days)`, `delete_entry`. Admin routes: `GET /admin/dlq`, `POST /admin/dlq/{task_id}/retry`, `POST /admin/dlq/retry-all`, `DELETE /admin/dlq/{task_id}`, `POST /admin/dlq/purge`, all behind `require_admin`. A scheduled `monitoring.check_dlq_depth` task (`*/5 * * * *`) warns when depth > 0.
+
+## Database patterns inside tasks
+
+- Never hold a transaction open across slow I/O (HTTP, uploads). Commit early to release locks, re-fetch after the slow call.
+- Each task gets its own session via `DbSession`.
+- Use optimistic locking for concurrent updates.
+
+```python
+record = await db.get(MyModel, id)
+record.status = "processing"
+await db.commit()                         # release connection
+result = await slow_external_api_call()
+record = await db.get(MyModel, id)        # re-fetch
+record.status = "done"
+await db.commit()
+```
+
+## Scheduling
+
+- This project runs **no scheduler container**, so label-based cron schedules do not fire until one is added. The rest of this section applies if/when you add it.
+- Scheduler only enqueues; workers execute. Scheduler is a **singleton** (`replicas: 1`; Kubernetes `strategy: Recreate`). Multiple instances duplicate tasks.
+- `LabelScheduleSource(broker)`: static cron on task decorators (cleanup, digests, sync). `ListRedisScheduleSource(url=TASKIQ_REDIS_URL, prefix="app_schedules")`: dynamic runtime schedules (`add_schedule` / `delete_schedule` with `ScheduledTask`; `time=` for one-off).
+- Cron: `minute hour dom month dow`, e.g. `*/5 * * * *`, `0 2 * * *`, `0 9 * * MON-FRI`.
+
+## Observability
+
+- Middleware logs `task.started|completed|failed|executing|executed|slow(>60s)` with `task_id`, `task_name`, `duration_s`.
+- Propagate `correlation_id` via labels (`kicker().with_labels(correlation_id=get_correlation_id())`) and a `CorrelationIdFilter` on the root logger.
+- Dashboard uses its own Postgres database (`taskiq_dashboard`) on the same server for isolation. Create it via `init-scripts/create-dashboard-db.sql` (backend root; mounted into `/docker-entrypoint-initdb.d`) (runs only on fresh volume; otherwise create manually).
+- Alert on: `task.failed` > 5/min for 5 min; any `task.slow`; `dlq.depth_check` depth > 0 for 15 min; no `task.executed` for 5 min; any `task.moved_to_dlq`.
+
+## Scaling and deployment
+
+- Workers scale horizontally (`--workers N --max-async-tasks M`). I/O-bound: high concurrency (up to 50). CPU-bound: `--max-async-tasks 1`, more workers. Separate streams per priority when needed.
+- Graceful shutdown: `--wait-tasks-timeout 90`, Kubernetes `terminationGracePeriodSeconds` > that value, `--hardkill-count 3`.
+- Unacked messages from crashed workers are reclaimed after `idle_timeout`.
+- Processes: worker (2+), scheduler (**1**), dashboard (1).
+
+```bash
+taskiq worker app.tasks.broker:broker app.tasks.workers app.tasks.handlers.notifications ... --workers 2 --max-async-tasks 10
+taskiq scheduler app.tasks.scheduler:scheduler app.tasks.handlers.cleanup app.tasks.handlers.reports app.tasks.handlers.sync
+```
+
+Defaults: `max_retries=3`, `default_delay=10s`, `max_delay_exponent=300s`, task `timeout=300s`, `idle_timeout=600000ms`, `maxlen=100000`, `result_ex_time=3600s`.
+
+## Security
+
+- Validate payloads with Pydantic. Never log PII or full payloads; redact `password`, `token`, `secret`, etc.
+- Short result TTL for sensitive results. Dashboard `api_token`: 32+ random chars, from secrets.
+
+## Testing
+
+- Unit: `InMemoryBroker` + `taskiq_fastapi.init(broker, app)` + `populate_dependency_context`; mock externals.
+- Integration: real Redis broker with a test queue.
+- Retry tests: `RetryableError` with `max_retries`, assert call count.
+- Marker/async style: follow `backend-testing.mdc` (`@pytest.mark.asyncio`; if the suite uses `anyio`, keep it consistent per file).
+
+## Anti-patterns
+
+Giant tasks; ORM objects as args; no idempotency; unbounded retries; no timeout; business logic in middleware; shared mutable state; blocking calls; logging full payloads; coupling to broker internals; no `maxlen`; workers without graceful shutdown.

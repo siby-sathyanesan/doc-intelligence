@@ -1,0 +1,187 @@
+# Docker Compose for the doc-intelligence backend (local development).
+# Lives in the backend root. Run from here: docker compose up --build
+# Compose reads ./.env automatically for ${VARS}; services also load it via env_file.
+
+name: doc-intelligence-backend
+
+services:
+  # ============================================================================
+  # FastAPI application (Uvicorn). Source is mounted; --reload restarts on change.
+  # Docs: http://localhost:8000/docs
+  # ============================================================================
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    volumes:
+      # Mount only source and config, never the whole project, so the image's
+      # virtualenv (/opt/venv) is not shadowed.
+      - ./app:/app/app
+      - ./tests:/app/tests
+      - ./scripts:/app/scripts
+      - ./alembic:/app/alembic
+      - ./alembic.ini:/app/alembic.ini
+      - ./pyproject.toml:/app/pyproject.toml
+      - ./pytest.ini:/app/pytest.ini
+    env_file:
+      - .env
+    environment:
+      UVICORN_ARGS: "--reload"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    networks:
+      - backend-network
+
+  # ============================================================================
+  # PostgreSQL
+  # ============================================================================
+  db:
+    image: postgres:18.4-alpine
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      # PostgreSQL 18+ uses /var/lib/postgresql as the base mount point.
+      - postgres_data:/var/lib/postgresql
+      # Runs on first volume creation (creates the taskiq_dashboard database).
+      - ./init-scripts:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - backend-network
+
+  # ============================================================================
+  # Redis: DB 0 app cache, DB 1 Taskiq broker/results/DLQ
+  # ============================================================================
+  redis:
+    image: redis:8.10.0-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - backend-network
+
+  # ============================================================================
+  # MinIO: S3-compatible storage for local development
+  # API: http://localhost:9000  Console: http://localhost:9001
+  # ============================================================================
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: server /data --console-address ":9001"
+    env_file:
+      - .env
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_API_CORS_ALLOW_ORIGIN: "http://localhost:5173"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - backend-network
+
+  # ============================================================================
+  # Mailpit: local SMTP capture (optional, api does not depend on it)
+  # UI: http://localhost:8025
+  # ============================================================================
+  mailpit:
+    image: axllent/mailpit:v1.30.6
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    networks:
+      - backend-network
+
+  # ============================================================================
+  # Worker: consumes tasks from Redis Streams.
+  # Always list app.tasks.workers first (registers startup handlers), then one
+  # entry per handler module under app/tasks/handlers/. Add modules as you create them.
+  # No scheduler service in this stack, so `schedule=[...]` cron labels do not fire.
+  # ============================================================================
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: >
+      taskiq worker app.tasks.broker:broker
+      app.tasks.workers
+      app.tasks.handlers.documents
+      --workers 2 --max-async-tasks 10
+    volumes:
+      - ./app:/app/app
+      - ./tests:/app/tests
+    env_file:
+      - .env
+    environment:
+      LOGFIRE_SERVICE_NAME: doc-intelligence-worker
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - backend-network
+
+  # ============================================================================
+  # Taskiq dashboard: http://localhost:8001 (standalone image, no app code)
+  # ============================================================================
+  taskiq-dashboard:
+    # Pinned to digest matching taskiq-dashboard Python package v0.4.4
+    image: ghcr.io/danfimov/taskiq-dashboard@sha256:f821f3902e9d31759665d5481e59517590206f9b9dbab414523864b1c4034e52
+    ports:
+      - "8001:8000"
+    environment:
+      TASKIQ_DASHBOARD__STORAGE_TYPE: postgres
+      TASKIQ_DASHBOARD__POSTGRES__DSN: ${TASKIQ_DASHBOARD_DB_URL}
+      TASKIQ_DASHBOARD__API__TOKEN: ${TASKIQ_DASHBOARD_API_TOKEN}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - backend-network
+
+volumes:
+  postgres_data:
+  minio_data:
+
+networks:
+  backend-network:
+    driver: bridge

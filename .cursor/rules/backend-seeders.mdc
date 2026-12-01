@@ -1,0 +1,107 @@
+---
+description: How to write idempotent database seeders, the models_registry mapper-resolution import, and seeder registration in init_db
+globs: **/app/db/**/*.py
+alwaysApply: false
+---
+
+# Database Seeders
+
+Seeders populate reference/master data. Every seeder is **idempotent**: match rows by a stable key, reconcile mutable fields on a hit, insert on a miss.
+
+## Two entry points per seeder module
+
+- `seed_<x>(session: AsyncSession)`: orchestrated variant. Uses a passed-in session, calls `flush()` only. Used by `init_db.py` and integration-test fixtures.
+- `run_<x>_seeder()`: standalone variant. Opens `AsyncSessionLocal`, calls `seed_<x>`, then `commit()`. Runnable via `python -m app.db.seeders.<x>`.
+
+The module ends with `if __name__ == "__main__": asyncio.run(run_<x>_seeder())`.
+
+`seed_<x>` MUST `flush()`, never `commit()`: `init_db.py` commits once at the end, and tests share a SAVEPOINT-wrapped session.
+
+## Mapper resolution: models_registry
+
+**Every seeder imports `app.db.models_registry` (side-effect import).**
+
+```python
+# Registers every ORM class so string-based relationships resolve when run standalone.
+import app.db.models_registry  # noqa: F401
+```
+
+Why: relationships are declared with string names (`relationship("Deity")`) and target classes are imported only under `TYPE_CHECKING`. Standalone seeders don't load routers, so unimported classes cause
+`InvalidRequestError: When initializing mapper ... failed to locate a name`.
+
+- `app/db/models_registry.py`: imports every ORM class and nothing else. Safe to import anywhere. **Add every new model here, and only here.**
+- `app/db/base_models.py`: `models_registry` + Taskiq task handlers, for worker/scheduler startup. **Never import from a seeder** (causes circular imports).
+- Keep the functional imports your code uses (`from app.modules...models.x import X`). The registry import does not expose class names.
+
+```python
+# ❌ hand-maintained "drag-in" imports
+from app.modules.templates.models.template import Template  # noqa: F401 - for relationship
+# ✅ one side-effect import
+import app.db.models_registry  # noqa: F401
+```
+
+## Idempotency keys
+
+- Preferred: human-readable `slug` (`doc-type-1`, `template-1`), assigned once, never changed.
+- Otherwise a natural key (`name`, `key`, `(event_type, channel)`).
+- Association tables: composite of their FKs, mirroring the table's unique index.
+- Cross-table references are resolved by slug at seed time. Unresolved reference: log a warning and skip, except where a config-validation guard must fail fast before persisting.
+
+## Registering a seeder
+
+1. Add `seed_<x>` / `run_<x>_seeder` lookups to `app/db/seeders/__init__.py` (lazy `__getattr__` imports).
+2. Add `seed_<x>(session)` to `app/db/init_db.py` in dependency order (e.g. document_types -> extraction_templates -> template_fields).
+
+## Template
+
+```python
+"""<Thing> seeder. Idempotent - matched by slug."""
+import asyncio
+import logging
+import uuid as uuid_lib
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.session import AsyncSessionLocal
+from app.modules.<module>.models.<thing> import Thing
+
+import app.db.models_registry  # noqa: F401
+
+logger = logging.getLogger(__name__)
+
+SEED_DATA = [...]
+
+
+async def seed_things(session: AsyncSession) -> None:
+    for record in SEED_DATA:
+        result = await session.execute(select(Thing).where(Thing.slug == record["slug"]))
+        existing = result.scalar_one_or_none()
+        if existing is not None:
+            existing.name = record["name"]      # reconcile mutable fields
+            continue
+        session.add(Thing(uuid=str(uuid_lib.uuid4()), **record))
+    await session.flush()                        # ✅ never commit() here
+
+
+async def run_things_seeder() -> None:
+    try:
+        async with AsyncSessionLocal() as session:
+            await seed_things(session)
+            await session.commit()
+    except Exception as e:
+        logger.error("Error running things seeder: %s", e)
+        raise
+
+
+if __name__ == "__main__":
+    asyncio.run(run_things_seeder())
+```
+
+## Verify
+
+```bash
+docker compose exec -T api python -m app.db.seeders.<x>        # must exit 0
+docker compose exec -T api python -m app.db.init_db            # logs "Database seeders completed successfully"
+docker compose exec -T api ruff check --select F401 app/db/seeders/   # only the registry import may carry noqa
+```

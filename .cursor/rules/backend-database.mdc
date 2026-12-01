@@ -1,0 +1,95 @@
+---
+description: Async SQLAlchemy 2.x setup, session lifecycle (get_db owns commit), flush-not-commit rule, TimestampMixin, Pydantic settings DB config
+globs: **/app/db/**/*.py, **/app/**/repository.py, **/app/**/models/**/*.py, **/app/core/config.py
+alwaysApply: false
+---
+
+# Database & Session Rules
+
+## Connection
+
+```
+DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/doc_intelligence_local_db
+```
+
+`asyncpg` is REQUIRED. Any other driver breaks async.
+
+## SQLAlchemy 2.x async only
+
+MUST use: `AsyncEngine`, `AsyncSession`, `async_sessionmaker`, `DeclarativeBase`.
+MUST NOT use: `create_engine()`, `Session`, `sessionmaker`, `engine.execute()`, `.query()` / `.filter()`.
+
+```python
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase
+
+class Base(DeclarativeBase):
+    pass
+
+engine: AsyncEngine = create_async_engine(DATABASE_URL)
+async_session_maker = async_sessionmaker(engine, expire_on_commit=False)
+```
+
+## Transaction ownership (single source of truth)
+
+- `get_db()` in `app/db/session.py` is the **sole owner** of `commit()` and `rollback()` for request-scoped sessions.
+- Repositories and seeders call `flush()` after writes, **never** `commit()`.
+- Reason: `commit()` collapses the SAVEPOINT used for test isolation (see `backend-testing.mdc`).
+- Session per request via dependency injection. Never use a global session.
+
+```python
+async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    async with async_session_maker() as session:
+        try:
+            yield session
+            await session.commit()      # ✅ only place commit() is called
+        except Exception:
+            await session.rollback()
+            raise
+```
+
+```python
+# ✅ repository write
+self.session.add(document)
+await self.session.flush()
+await self.session.refresh(document)
+
+# ❌ await self.session.commit()   # breaks SAVEPOINT isolation
+# ❌ global_session = AsyncSession(engine)
+```
+
+Seeder rules are in `backend-seeders.mdc`. Taskiq task sessions have their own dependency; see `backend-taskiq.mdc`.
+
+## Timestamps (UTC)
+
+All tables inherit `TimestampMixin`. Always `DateTime(timezone=True)`, DB-level defaults.
+
+```python
+class TimestampMixin:
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+```
+
+Every table also has `id` (Integer PK, autoincrement) and `uuid` (String(36), unique). Expose `uuid`, not `id`, in public APIs.
+
+## Settings
+
+Use `pydantic-settings` (`app/core/config.py`, `settings` singleton). Env vars only for secrets and URLs. Keep `.env.example` in sync with every new setting.
+
+Redis allocation: DB 0 = app cache (`REDIS_URL`), DB 1 = all Taskiq infrastructure (`TASKIQ_REDIS_URL`).
+
+## Repository example
+
+```python
+class UserRepository:
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def get_by_id(self, user_id: int) -> User | None:
+        result = await self.session.execute(select(User).where(User.id == user_id))
+        return result.scalar_one_or_none()
+```
