@@ -4,6 +4,7 @@ from app.api.errors import http_error
 from app.core.exceptions import AppError
 from app.modules.users.dependencies import CurrentUser, DbSession
 from app.modules.users.schema import (
+    DefaultOrganisationRequest,
     LoginRequest,
     RegisterRequest,
     ResendVerificationRequest,
@@ -55,5 +56,17 @@ async def login(body: LoginRequest, db: DbSession) -> TokenResponse:
 async def me(user: CurrentUser, db: DbSession) -> UserResponse:
     try:
         return await UserService(db).me(user)
+    except AppError as exc:
+        raise http_error(exc) from exc
+
+
+@router.patch("/me/default-organisation", response_model=UserResponse)
+async def set_default_organisation(
+    body: DefaultOrganisationRequest,
+    user: CurrentUser,
+    db: DbSession,
+) -> UserResponse:
+    try:
+        return await UserService(db).set_default_organisation(user, body.organisation_uuid)
     except AppError as exc:
         raise http_error(exc) from exc

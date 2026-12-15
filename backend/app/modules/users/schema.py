@@ -57,13 +57,24 @@ class ResendVerificationRequest(BaseModel):
         return normalize_email(value)
 
 
+class OrganisationMembershipResponse(BaseModel):
+    uuid: str
+    name: str
+    role: str
+
+
+class DefaultOrganisationRequest(BaseModel):
+    organisation_uuid: str = Field(min_length=1)
+
+
 class UserResponse(BaseModel):
     uuid: str
     email: str
     full_name: str
     role: str
     email_verified: bool
-    organisation_uuid: str | None
+    organisations: list[OrganisationMembershipResponse]
+    default_organisation_uuid: str | None
     created_at: datetime
     model_config = ConfigDict(from_attributes=True)
 
@@ -74,13 +85,18 @@ class TokenResponse(BaseModel):
     expires_in: int
 
 
-def user_response(user: User, organisation_uuid: str | None) -> UserResponse:
+def user_response(
+    user: User,
+    organisations: list[OrganisationMembershipResponse],
+    default_organisation_uuid: str | None,
+) -> UserResponse:
     return UserResponse(
         uuid=user.uuid,
         email=user.email,
         full_name=user.full_name,
         role=user.role,
         email_verified=user.email_verified_at is not None,
-        organisation_uuid=organisation_uuid,
+        organisations=organisations,
+        default_organisation_uuid=default_organisation_uuid,
         created_at=user.created_at,
     )

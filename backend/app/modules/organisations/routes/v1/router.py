@@ -8,8 +8,10 @@ from app.core.pagination import Pagination, paginated_payload
 from app.modules.organisations.schema import (
     ApproveJoinRequest,
     JoinRequestResponse,
+    MyOrganisationJoinStatus,
     OrganisationCreate,
     OrganisationResponse,
+    OrganisationUpdate,
     TagCreate,
     TagResponse,
     TagUpdate,
@@ -64,6 +66,48 @@ async def get_organisation(
         raise http_error(exc) from exc
 
 
+@organisations_router.patch("/{organisation_uuid}", response_model=OrganisationResponse)
+async def update_organisation(
+    organisation_uuid: str,
+    body: OrganisationUpdate,
+    _: AdminUser,
+    db: DbSession,
+) -> OrganisationResponse:
+    try:
+        return await OrganisationService(db).update_organisation(
+            organisation_uuid, body.name
+        )
+    except AppError as exc:
+        raise http_error(exc) from exc
+
+
+@organisations_router.delete("/{organisation_uuid}")
+async def delete_organisation(
+    organisation_uuid: str,
+    _: AdminUser,
+    db: DbSession,
+) -> dict[str, bool]:
+    try:
+        return await OrganisationService(db).delete_organisation(organisation_uuid)
+    except AppError as exc:
+        raise http_error(exc) from exc
+
+
+@organisations_router.get(
+    "/{organisation_uuid}/join-requests/me",
+    response_model=MyOrganisationJoinStatus,
+)
+async def my_join_status(
+    organisation_uuid: str,
+    user: CurrentUser,
+    db: DbSession,
+) -> MyOrganisationJoinStatus:
+    try:
+        return await OrganisationService(db).my_join_status(user, organisation_uuid)
+    except AppError as exc:
+        raise http_error(exc) from exc
+
+
 @organisations_router.post(
     "/{organisation_uuid}/join-requests",
     status_code=201,
@@ -105,11 +149,12 @@ async def create_tag(
 async def list_tags(
     organisation_uuid: str,
     pagination: Pagination,
-    _: AdminUser,
+    user: CurrentUser,
     db: DbSession,
 ) -> dict[str, object]:
     try:
         result = await OrganisationService(db).list_tags(
+            user,
             organisation_uuid,
             pagination.page,
             pagination.per_page,

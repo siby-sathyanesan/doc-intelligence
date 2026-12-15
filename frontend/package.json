@@ -14,8 +14,9 @@
     "node": ">=22.12"
   },
   "dependencies": {
-    "@lucide/vue": "^1.84.0",
+    "@lucide/vue": "^1.85.0",
     "@tailwindcss/vite": "^4.3.5",
+    "@vueuse/core": "^15.1.0",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "pinia": "^4.1.0",

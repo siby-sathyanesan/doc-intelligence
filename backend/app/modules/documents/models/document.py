@@ -28,6 +28,7 @@ class Document(Base, TimestampMixin):
         nullable=False,
         index=True,
     )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     content_type: Mapped[str] = mapped_column(String(127), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(512), unique=True, nullable=False)

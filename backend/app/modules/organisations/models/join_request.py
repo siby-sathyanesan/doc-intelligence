@@ -16,8 +16,9 @@ class JoinRequest(Base, TimestampMixin):
     __tablename__ = "join_requests"
     __table_args__ = (
         Index(
-            "uq_join_requests_user_pending",
+            "uq_join_requests_user_org_pending",
             "user_id",
+            "organisation_id",
             unique=True,
             postgresql_where=text("status = 'pending'"),
         ),

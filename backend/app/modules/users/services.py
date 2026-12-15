@@ -5,10 +5,14 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.exceptions import ConflictError, ForbiddenError, UnauthorizedError
+from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, UnauthorizedError
 from app.core.mail import send_verification_email
 from app.core.security import create_access_token, hash_password, verify_password
-from app.modules.organisations.repository import OrganisationRepository
+from app.modules.organisations.repository import (
+    OrganisationMemberRepository,
+    OrganisationRepository,
+)
+from app.modules.users.schema import OrganisationMembershipResponse
 from app.modules.users.models.user import Role, User
 from app.modules.users.repository import EmailTokenRepository, UserRepository
 from app.modules.users.schema import (
@@ -24,8 +28,10 @@ def hash_token(token: str) -> str:
 
 class UserService:
     def __init__(self, session: AsyncSession) -> None:
+        self.session = session
         self.users = UserRepository(session)
         self.tokens = EmailTokenRepository(session)
+        self.memberships = OrganisationMemberRepository(session)
         self.organisations = OrganisationRepository(session)
 
     async def register(self, email: str, password: str, full_name: str) -> UserResponse:
@@ -73,6 +79,23 @@ class UserService:
     async def me(self, user: User) -> UserResponse:
         return await self._response(user)
 
+    async def set_default_organisation(
+        self,
+        user: User,
+        organisation_uuid: str,
+    ) -> UserResponse:
+        if user.role != Role.MEMBER:
+            raise ForbiddenError("Only members can set a default organisation")
+        organisation = await self.organisations.get_by_uuid(organisation_uuid)
+        if organisation is None:
+            raise NotFoundError("Organisation not found")
+        if await self.memberships.get_membership(user.id, organisation.id) is None:
+            raise ForbiddenError("You are not a member of that organisation")
+        user.default_organisation_id = organisation.id
+        await self.session.flush()
+        await self.session.refresh(user)
+        return await self._response(user)
+
     async def _issue_token(self, user: User) -> None:
         raw = secrets.token_urlsafe(32)
         expires = datetime.now(UTC) + timedelta(
@@ -86,9 +109,14 @@ class UserService:
         await send_verification_email(user.email, raw)
 
     async def _response(self, user: User) -> UserResponse:
-        organisation_uuid = None
-        if user.organisation_id is not None:
-            organisation = await self.organisations.get_by_id(user.organisation_id)
-            if organisation is not None:
-                organisation_uuid = organisation.uuid
-        return user_response(user, organisation_uuid)
+        rows = await self.memberships.list_for_user(user.id)
+        organisations = [
+            OrganisationMembershipResponse(uuid=org_uuid, name=name, role=role)
+            for org_uuid, name, role in rows
+        ]
+        default_organisation_uuid: str | None = None
+        if user.default_organisation_id is not None:
+            org = await self.organisations.get_by_id(user.default_organisation_id)
+            if org is not None:
+                default_organisation_uuid = org.uuid
+        return user_response(user, organisations, default_organisation_uuid)

@@ -1,29 +1,49 @@
-from fastapi import APIRouter, UploadFile
+from fastapi import APIRouter
 
 from app.api.errors import http_error
 from app.core.exceptions import AppError
 from app.core.pagination import Pagination, paginated_payload
-from app.modules.documents.schema import DocumentResponse
+from app.modules.documents.schema import (
+    DocumentCompleteRequest,
+    DocumentConstraintsResponse,
+    DocumentPresignRequest,
+    DocumentPresignResponse,
+    DocumentResponse,
+)
 from app.modules.documents.services import DocumentService
 from app.modules.users.dependencies import CurrentUser, DbSession
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 
-@router.post("", status_code=202, response_model=DocumentResponse)
-async def upload_document(
-    file: UploadFile,
+@router.get("/constraints", response_model=DocumentConstraintsResponse)
+async def document_constraints(
+    _user: CurrentUser,
+    db: DbSession,
+) -> DocumentConstraintsResponse:
+    return DocumentService(db).constraints()
+
+
+@router.post("/presign", response_model=DocumentPresignResponse)
+async def presign_document(
+    body: DocumentPresignRequest,
+    user: CurrentUser,
+    db: DbSession,
+) -> DocumentPresignResponse:
+    try:
+        return await DocumentService(db).presign(user, body)
+    except AppError as exc:
+        raise http_error(exc) from exc
+
+
+@router.post("/complete", status_code=202, response_model=DocumentResponse)
+async def complete_document(
+    body: DocumentCompleteRequest,
     user: CurrentUser,
     db: DbSession,
 ) -> DocumentResponse:
-    data = await file.read()
     try:
-        return await DocumentService(db).upload(
-            user,
-            file.filename or "",
-            file.content_type or "",
-            data,
-        )
+        return await DocumentService(db).complete(user, body)
     except AppError as exc:
         raise http_error(exc) from exc
 

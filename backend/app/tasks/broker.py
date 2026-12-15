@@ -6,6 +6,7 @@ from taskiq import SmartRetryMiddleware
 from taskiq_redis import RedisAsyncResultBackend, RedisStreamBroker
 
 from app.core.config import settings
+from app.tasks.dashboard_middleware import dashboard_middleware
 from app.tasks.exceptions import RetryableError
 
 result_backend: RedisAsyncResultBackend[Any] = RedisAsyncResultBackend(
@@ -25,6 +26,7 @@ broker = (
     )
     .with_result_backend(result_backend)
     .with_middlewares(
+        dashboard_middleware(),
         SmartRetryMiddleware(
             default_retry_count=3,
             default_delay=10,

@@ -19,6 +19,18 @@ class OrganisationCreate(BaseModel):
         return name
 
 
+class OrganisationUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        name = value.strip()
+        if not name:
+            raise ValueError("Name is required")
+        return name
+
+
 class OrganisationResponse(BaseModel):
     uuid: str
     name: str
@@ -32,7 +44,14 @@ class JoinRequestResponse(BaseModel):
     status: str
     user_email: str
     organisation_uuid: str
+    organisation_name: str
     created_at: datetime
+
+
+class MyOrganisationJoinStatus(BaseModel):
+    membership_role: str | None
+    request_status: str | None
+    request_uuid: str | None
 
 
 class ApproveJoinRequest(BaseModel):

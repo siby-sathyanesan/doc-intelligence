@@ -56,7 +56,10 @@ function apiBaseUrl(): string {
   return url.replace(/\/$/, '')
 }
 
-export async function api<T>(path: string, options: ApiOptions = {}): Promise<T> {
+async function fetchEnvelope<T>(
+  path: string,
+  options: ApiOptions = {},
+): Promise<ApiEnvelope<T>> {
   const headers = new Headers({ Accept: 'application/json' })
   if (options.body !== undefined) {
     headers.set('Content-Type', 'application/json')
@@ -82,5 +85,24 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
   if (!response.ok || !envelope.success) {
     throw new ApiError(envelope.errors ?? [], response.status)
   }
+  return envelope
+}
+
+export async function api<T>(path: string, options: ApiOptions = {}): Promise<T> {
+  const envelope = await fetchEnvelope<T>(path, options)
   return envelope.data
+}
+
+export interface ApiListResult<T> {
+  items: T[]
+  pagination: PaginationMeta
+}
+
+export async function apiList<T>(path: string, options: ApiOptions = {}): Promise<ApiListResult<T>> {
+  const envelope = await fetchEnvelope<T[]>(path, options)
+  const pagination = envelope.meta.pagination
+  if (!pagination) {
+    throw new ApiError([{ message: 'Missing pagination meta' }], 500)
+  }
+  return { items: envelope.data, pagination }
 }

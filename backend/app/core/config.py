@@ -24,8 +24,10 @@ class Settings(BaseSettings):
     MINIO_ROOT_USER: str
     MINIO_ROOT_PASSWORD: str
     MINIO_ENDPOINT: str = "http://minio:9000"
+    MINIO_PUBLIC_ENDPOINT: str = "http://localhost:9000"
     MINIO_BUCKET: str = "documents"
-    MAX_UPLOAD_BYTES: int = 20 * 1024 * 1024
+    MAX_UPLOAD_BYTES: int = 5 * 1024 * 1024
+    ALLOWED_DOCUMENT_EXTENSIONS: str = ".doc,.txt,.pdf,.xls"
 
     JWT_SECRET: str
     JWT_TTL_SECONDS: int = 3600
@@ -51,6 +53,8 @@ class Settings(BaseSettings):
 
     TASKIQ_DASHBOARD_DB_URL: str
     TASKIQ_DASHBOARD_API_TOKEN: str
+    # Base URL for DashboardMiddleware (API + worker POST task events here).
+    TASKIQ_DASHBOARD_URL: str = "http://taskiq-dashboard:8000"
 
     @field_validator("DATABASE_URL", "TASKIQ_DASHBOARD_DB_URL")
     @classmethod

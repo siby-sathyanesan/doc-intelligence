@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import create_access_token, hash_password
 from app.core.slug import slugify
 from app.modules.organisations.models.organisation import Organisation
+from app.modules.organisations.models.organisation_member import OrganisationMember
 from app.modules.users.models.user import Role, User
 
 
@@ -36,6 +37,7 @@ async def make_user(
     role: str = Role.MEMBER,
     verified: bool = True,
     organisation: Organisation | None = None,
+    membership_role: str | None = None,
     full_name: str = "Test User",
 ) -> User:
     user = User(
@@ -45,11 +47,24 @@ async def make_user(
         full_name=full_name,
         role=role,
         email_verified_at=datetime.now(UTC) if verified else None,
-        organisation_id=organisation.id if organisation is not None else None,
     )
     session.add(user)
     await session.flush()
     await session.refresh(user)
+    if organisation is not None:
+        org_role = membership_role
+        if org_role is None:
+            org_role = role if role in {Role.MEMBER, Role.VIEWER} else Role.MEMBER
+        session.add(
+            OrganisationMember(
+                uuid=str(uuid4()),
+                user_id=user.id,
+                organisation_id=organisation.id,
+                role=org_role,
+            )
+        )
+        user.default_organisation_id = organisation.id
+        await session.flush()
     return user
 
 

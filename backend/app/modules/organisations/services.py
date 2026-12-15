@@ -21,11 +21,13 @@ from app.modules.organisations.models.join_request import JoinRequestStatus
 from app.modules.organisations.models.organisation import Organisation
 from app.modules.organisations.repository import (
     JoinRequestRepository,
+    OrganisationMemberRepository,
     OrganisationRepository,
     TagRepository,
 )
 from app.modules.organisations.schema import (
     JoinRequestResponse,
+    MyOrganisationJoinStatus,
     OrganisationResponse,
     TagResponse,
     organisation_response,
@@ -40,6 +42,7 @@ class OrganisationService:
         self.session = session
         self.organisations = OrganisationRepository(session)
         self.joins = JoinRequestRepository(session)
+        self.memberships = OrganisationMemberRepository(session)
         self.tags = TagRepository(session)
         self.users = UserRepository(session)
         self.documents = DocumentRepository(session)
@@ -72,6 +75,41 @@ class OrganisationService:
             raise NotFoundError("Organisation not found")
         return organisation_response(organisation)
 
+    async def update_organisation(
+        self,
+        organisation_uuid: str,
+        name: str,
+    ) -> OrganisationResponse:
+        organisation = await self.organisations.get_by_uuid(organisation_uuid)
+        if organisation is None:
+            raise NotFoundError("Organisation not found")
+        slug = slugify(name)
+        existing = await self.organisations.get_by_slug(slug)
+        if existing is not None and existing.id != organisation.id:
+            raise ConflictError("An organisation with that name already exists")
+        organisation.name = name
+        organisation.slug = slug
+        await self.session.flush()
+        await self.session.refresh(organisation)
+        return organisation_response(organisation)
+
+    async def delete_organisation(self, organisation_uuid: str) -> dict[str, bool]:
+        organisation = await self.organisations.get_by_uuid(organisation_uuid)
+        if organisation is None:
+            raise NotFoundError("Organisation not found")
+        org_id = organisation.id
+        if await self.organisations.count_users(org_id) > 0:
+            raise ConflictError("Organisation still has members")
+        if await self.tags.count_for_organisation(org_id) > 0:
+            raise ConflictError("Organisation still has tags")
+        if await self.documents.count_for_organisations([org_id]) > 0:
+            raise ConflictError("Organisation still has documents")
+        if await self.organisations.count_join_requests(org_id) > 0:
+            raise ConflictError("Organisation still has join requests")
+        await self.session.delete(organisation)
+        await self.session.flush()
+        return {"deleted": True}
+
     async def request_join(
         self,
         user: User,
@@ -79,20 +117,37 @@ class OrganisationService:
     ) -> JoinRequestResponse:
         if user.role == Role.ADMIN:
             raise ForbiddenError("Admins cannot request to join an organisation")
-        if user.organisation_id is not None:
-            raise ConflictError("User already belongs to an organisation")
-        if await self.joins.get_pending_for_user(user.id) is not None:
-            raise ConflictError("A join request is already pending")
         organisation = await self.organisations.get_by_uuid(organisation_uuid)
         if organisation is None:
             raise NotFoundError("Organisation not found")
+        if await self.memberships.get_membership(user.id, organisation.id) is not None:
+            raise ConflictError("User already belongs to this organisation")
+        if await self.joins.get_pending_for_user_and_org(user.id, organisation.id):
+            raise ConflictError("A join request is already pending for this organisation")
         row = await self.joins.create(user_id=user.id, organisation_id=organisation.id)
         return JoinRequestResponse(
             uuid=row.uuid,
             status=row.status,
             user_email=user.email,
             organisation_uuid=organisation.uuid,
+            organisation_name=organisation.name,
             created_at=row.created_at,
+        )
+
+    async def my_join_status(
+        self,
+        user: User,
+        organisation_uuid: str,
+    ) -> MyOrganisationJoinStatus:
+        organisation = await self.organisations.get_by_uuid(organisation_uuid)
+        if organisation is None:
+            raise NotFoundError("Organisation not found")
+        membership = await self.memberships.get_membership(user.id, organisation.id)
+        latest = await self.joins.get_latest_for_user_and_org(user.id, organisation.id)
+        return MyOrganisationJoinStatus(
+            membership_role=membership.role if membership is not None else None,
+            request_status=latest.status if latest is not None else None,
+            request_uuid=latest.uuid if latest is not None else None,
         )
 
     async def list_join_requests(
@@ -115,9 +170,10 @@ class OrganisationService:
                 status=request.status,
                 user_email=email,
                 organisation_uuid=organisation_uuid,
+                organisation_name=organisation_name,
                 created_at=request.created_at,
             )
-            for request, email, organisation_uuid in rows
+            for request, email, organisation_uuid, organisation_name in rows
         ]
         return PaginatedResult(items=items, total=total, page=page, per_page=per_page)
 
@@ -149,10 +205,16 @@ class OrganisationService:
         if status is JoinRequestStatus.APPROVED:
             if user.role == Role.ADMIN:
                 raise ConflictError("Admins are not assigned through join requests")
-            if user.organisation_id is not None:
-                raise ConflictError("User already belongs to an organisation")
-            user.role = role or Role.MEMBER
-            user.organisation_id = organisation.id
+            if await self.memberships.get_membership(user.id, organisation.id):
+                raise ConflictError("User already belongs to this organisation")
+            membership_role = role or Role.MEMBER
+            await self.memberships.create(
+                user_id=user.id,
+                organisation_id=organisation.id,
+                role=membership_role,
+            )
+            if user.default_organisation_id is None:
+                user.default_organisation_id = organisation.id
         row.status = status
         await self.session.flush()
         return JoinRequestResponse(
@@ -160,6 +222,7 @@ class OrganisationService:
             status=row.status,
             user_email=user.email,
             organisation_uuid=organisation.uuid,
+            organisation_name=organisation.name,
             created_at=row.created_at,
         )
 
@@ -184,11 +247,13 @@ class OrganisationService:
 
     async def list_tags(
         self,
+        user: User,
         organisation_uuid: str,
         page: int,
         per_page: int,
     ) -> PaginatedResult[TagResponse]:
         organisation = await self._organisation(organisation_uuid)
+        await self._require_org_access(user, organisation.id)
         key = tag_cache_key(organisation.uuid, page, per_page)
         cached = await cache_get(key)
         if isinstance(cached, dict) and "items" in cached and "total" in cached:
@@ -256,3 +321,9 @@ class OrganisationService:
         if organisation is None:
             raise NotFoundError("Organisation not found")
         return organisation
+
+    async def _require_org_access(self, user: User, organisation_id: int) -> None:
+        if user.role == Role.ADMIN:
+            return
+        if await self.memberships.get_membership(user.id, organisation_id) is None:
+            raise ForbiddenError("You have not joined this organisation")

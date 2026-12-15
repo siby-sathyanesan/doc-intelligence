@@ -26,7 +26,7 @@ class User(Base, TimestampMixin):
         DateTime(timezone=True),
         nullable=True,
     )
-    organisation_id: Mapped[int | None] = mapped_column(
+    default_organisation_id: Mapped[int | None] = mapped_column(
         ForeignKey("organisations.id"),
         nullable=True,
         index=True,

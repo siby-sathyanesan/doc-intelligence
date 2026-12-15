@@ -19,6 +19,7 @@ class DocumentRepository:
         document_uuid: str,
         organisation_id: int,
         uploaded_by_id: int,
+        name: str,
         filename: str,
         content_type: str,
         storage_key: str,
@@ -28,6 +29,7 @@ class DocumentRepository:
             uuid=document_uuid,
             organisation_id=organisation_id,
             uploaded_by_id=uploaded_by_id,
+            name=name,
             filename=filename,
             content_type=content_type,
             storage_key=storage_key,
@@ -45,26 +47,30 @@ class DocumentRepository:
         )
         return result.scalar_one_or_none()
 
-    async def list_for_organisation(
+    async def list_for_organisations(
         self,
-        organisation_id: int,
+        organisation_ids: list[int],
         skip: int,
         limit: int,
     ) -> Sequence[Document]:
+        if not organisation_ids:
+            return []
         result = await self.session.execute(
             select(Document)
-            .where(Document.organisation_id == organisation_id)
+            .where(Document.organisation_id.in_(organisation_ids))
             .order_by(Document.created_at.desc())
             .offset(skip)
             .limit(limit)
         )
         return result.scalars().all()
 
-    async def count_for_organisation(self, organisation_id: int) -> int:
+    async def count_for_organisations(self, organisation_ids: list[int]) -> int:
+        if not organisation_ids:
+            return 0
         result = await self.session.execute(
             select(func.count())
             .select_from(Document)
-            .where(Document.organisation_id == organisation_id)
+            .where(Document.organisation_id.in_(organisation_ids))
         )
         return int(result.scalar_one())
 
